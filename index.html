@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ACC Sherlock v0.6 STUDIO — Video + Telemetry + Delta + Coach</title>
+<link rel="manifest" href="manifest.json">
+<meta name="theme-color" content="#0b0b0f">
+<style>
+  :root{ --bg:#0b0b0f; --card:#141821; --card2:#0f121a; --line:#2a3040; --text:#e9eef7; --muted:#a1a8b8; }
+  *{ box-sizing:border-box }
+  html,body{ margin:0; background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif }
+  header{ position:sticky; top:0; background:rgba(10,12,16,.85); backdrop-filter:blur(6px); border-bottom:1px solid var(--line); padding:12px 14px; display:flex; align-items:center; justify-content:space-between }
+  h1{ margin:0; font-size:clamp(18px,2.6vw,26px) }
+  .wrap{ max-width:1720px; margin:0 auto; padding:14px }
+  .row{ display:flex; gap:10px; flex-wrap:wrap; align-items:center }
+  .card{ background:var(--card); border:1px solid var(--line); border-radius:12px; padding:12px; margin-bottom:12px }
+  .panel{ display:grid; gap:12px; grid-template-columns: 2fr 1fr }
+  .col{ display:grid; gap:12px }
+  .muted{ color:var(--muted) }
+  label,button,select,input[type=file],input[type=number]{ background:#1b2130; color:var(--text); border:1px solid #2e3750; border-radius:10px; padding:8px 12px }
+  button:hover{ border-color:#8aa0ff; cursor:pointer }
+  canvas{ width:100%; height:280px; background:#0f121a; border:1px solid #222a38; border-radius:10px }
+  #video{ width:100%; height:280px; background:#000; border:1px solid #222a38; border-radius:10px }
+  table{ width:100%; border-collapse:collapse; font-size:14px }
+  th,td{ padding:8px 10px; border-bottom:1px solid #222a38 }
+  th{ text-align:left; color:#cfd8dc }
+  .right{ text-align:right }
+  .pill{ display:inline-block; padding:4px 8px; border-radius:999px; border:1px solid #2d3443; background:#20283a; font-size:12px }
+</style>
+</head>
+<body>
+<header>
+  <h1>ACC Sherlock v0.6 STUDIO</h1>
+  <div class="row">
+    <span class="pill">Video‑Sync • Δt • Track‑Map • Corner‑Coach</span>
+  </div>
+</header>
+
+<div class="wrap">
+  <div class="card">
+    <div class="row">
+      <input id="telemetry" type="file" multiple accept=".csv,.tsv,.json,.ndjson" />
+      <input id="videoFile" type="file" accept="video/*" />
+      <label>Offset (s) <input id="offset" type="number" step="0.01" value="0"></label>
+      <label>Glättung <select id="smooth"><option>1</option><option selected>5</option><option>9</option><option>13</option></select></label>
+      <label>Referenz <select id="refLap"></select></label>
+      <button id="btnAvg">Ø‑Lap</button>
+      <button id="btnIdeal">Ideal‑Lap</button>
+      <button id="btnReset">Reset</button>
+    </div>
+    <div id="status" class="muted" style="margin-top:6px"></div>
+  </div>
+
+  <div class="panel">
+    <div class="col">
+      <div class="card">
+        <canvas id="plotMain"></canvas>
+        <div class="muted">Links/Scroll: Pan/Zoom • Klick: Cursor • Δt (unten) vs. Referenz</div>
+      </div>
+      <div class="card">
+        <canvas id="plotDelta"></canvas>
+      </div>
+    </div>
+    <div class="col">
+      <div class="card">
+        <video id="video" controls></video>
+      </div>
+      <div class="card">
+        <canvas id="track"></canvas>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>Corner‑Coach (pro Kurve)</h3>
+    <table id="coachTable"><thead>
+      <tr><th>#</th><th>t_in → Apex → t_out</th><th>v_in / v_apex / v_out</th><th>Brake</th><th>Gas</th><th>Δt</th><th>Empfehlung</th></tr>
+    </thead><tbody></tbody></table>
+  </div>
+</div>
+
+<script>
+const palette=['#9ad','#ad9','#d9a','#a9d','#da9','#9da','#8ef','#e8f','#8fa','#fa8','#8ae'];
+const $=id=>document.getElementById(id);
+const num=v=>{const n=parseFloat(String(v).replace(',','.')); return isFinite(n)? n:0;};
+
+function parseText(text){
+  const t=text.trim();
+  if(t.startsWith('[')) return JSON.parse(t);
+  if(t.startsWith('{')) return [JSON.parse(t)];
+  const delim = t.includes('\t')? '\t' : (t.includes(';')? ';' : ',');
+  const lines=t.split(/\r?\n/).filter(x=>x.trim().length);
+  const headers=lines.shift().split(delim).map(h=>h.trim());
+  return lines.map(ln=>{ const cols=ln.split(delim); const o={}; headers.forEach((h,i)=> o[h]=(cols[i]??'').trim()); return o; });
+}
+
+const state={ laps:[], ref:0, smooth:5, offset:0, cursor:0, video:null };
+
+function movingAvg(arr, win){ if(win<=1) return arr.slice(); const out=[]; let sum=0; for(let i=0;i<arr.length;i++){ sum+=arr[i]; if(i>=win) sum-=arr[i-win]; out[i]= i>=win-1? sum/win : arr[i]; } return out; }
+function normRow(r){
+  return {
+    t: num(r.Time??r.time??r.t??0),
+    speed: num(r.Speed??r.speed??r.kmh??0),
+    throttle: (function(){ const v=num(r.Throttle??r.throttle??r.Accel??0); return v>1.5? v/100 : v; })(),
+    brake: (function(){ const v=num(r.Brake??r.brake??r.BrakePos??0); return v>1.5? v/100 : v; })(),
+    gear: num(r.Gear??r.gear??0),
+    lat: num(r.LatG??r.lat??r.LatAccel??0),
+    lon: num(r.LongG??r.lon??r.LongAccel??0),
+    x: ('X' in r || 'x' in r)? num(r.X??r.x): null,
+    y: ('Y' in r || 'y' in r)? num(r.Y??r.y): null
+  };
+}
+
+function buildLap(name, rows){
+  const data = rows.map(normRow);
+  const t = data.map(d=>d.t);
+  const T = (t.length? (t[t.length-1]-t[0]) : rows.length/50);
+  const sp = movingAvg(data.map(d=>d.speed), state.smooth);
+  const thr = movingAvg(data.map(d=>d.throttle*100), state.smooth);
+  const brk = movingAvg(data.map(d=>d.brake*100), state.smooth);
+  const lat = movingAvg(data.map(d=>d.lat), state.smooth);
+  const lon = movingAvg(data.map(d=>d.lon), state.smooth);
+  const gear = data.map(d=>d.gear);
+  const vavg = sp.reduce((a,v)=>a+v,0)/Math.max(1,sp.length);
+  const progress = data.map((_,i)=> i/Math.max(1,data.length-1));
+  const x = data.map(d=>d.x), y=data.map(d=>d.y);
+  return { name, t, T, sp, thr, brk, gear, lat, lon, x, y, vavg, progress, raw:rows };
+}
+
+function resampleLap(lap, N=1000){
+  const x=lap.progress; const mk=arr=>{
+    const out=new Array(N);
+    for(let i=0;i<N;i++){ const p=i/(N-1); let j=Math.floor(p*(x.length-1)); const a=j, b=Math.min(x.length-1,j+1);
+      const xa=x[a], xb=x[b], w=(p-xa)/Math.max(1e-9,(xb-xa)||1/(x.length-1)); out[i]=(arr[a]||0)*(1-w)+(arr[b]||0)*w; }
+    return out;
+  };
+  return { name:lap.name, T:lap.T, sp:mk(lap.sp), thr:mk(lap.thr), brk:mk(lap.brk), gear:mk(lap.gear), lat:mk(lap.lat), lon:mk(lap.lon) };
+}
+
+function deltaCurve(ref, cmp){
+  const N=Math.min(ref.sp.length, cmp.sp.length); const out=new Array(N).fill(0); let cum=0;
+  for(let i=1;i<N;i++){ const vR=Math.max(1, ref.sp[i]/3.6), vC=Math.max(1, cmp.sp[i]/3.6); const dt=(1/vC - 1/vR); cum+=dt; out[i]=cum; }
+  const scale=((cmp.T - ref.T) || 0) / (cum || 1); for(let i=0;i<N;i++) out[i]*=scale; return out;
+}
+
+class Plot {
+  constructor(canvas){ this.c=canvas; this.g=canvas.getContext('2d'); this.series=[]; this.labels=[]; this.xs=[]; this.view={xmin:0,xmax:1,ymin:0,ymax:1}; this.cursor=null; this._bind(); }
+  set(xs, series, labels){ this.xs=xs; this.series=series; this.labels=labels||[]; this._autoY(); this.view.xmin=xs[0]; this.view.xmax=xs[xs.length-1]; this.draw(); }
+  _autoY(){ let mn=Infinity,mx=-Infinity; this.series.forEach(s=> s.forEach(v=>{ if(isFinite(v)){ if(v<mn) mn=v; if(v>mx) mx=v; } })); if(!isFinite(mn)) mn=0,mx=1; if(mx===mn) mx+=1; this.view.ymin=mn; this.view.ymax=mx; }
+  _bind(){ const c=this.c; c.addEventListener('wheel',(e)=>{ e.preventDefault(); const f=Math.exp(-e.deltaY*0.001); const xm=this._xFromPx(e.offsetX); const nx1=xm+(this.view.xmin-xm)*f; const nx2=xm+(this.view.xmax-xm)*f; this.view.xmin=nx1; this.view.xmax=nx2; this.draw(); }, {passive:false});
+    let drag=false,lastX=0; c.addEventListener('mousedown',e=>{ drag=true; lastX=e.offsetX; this.cursor=e.offsetX; }); window.addEventListener('mouseup',()=>drag=false);
+    c.addEventListener('mousemove',e=>{ if(drag){ const dx=e.offsetX-lastX; lastX=e.offsetX; const span=this.view.xmax-this.view.xmin; const W=c.clientWidth-72; const rx=dx/W*span; this.view.xmin-=rx; this.view.xmax-=rx; } this.cursor=e.offsetX; this.draw(); });
+    c.addEventListener('click',e=>{ const t = this._xFromPx(e.offsetX); state.cursor = t; if(state.video){ state.video.currentTime = Math.max(0, t - state.offset); } }); }
+  _xToPx(x){ const pad=36,w=this.c.clientWidth-pad*2; return pad+(x-this.view.xmin)/(this.view.xmax-this.view.xmin)*w; }
+  _yToPx(y){ const pad=20,h=this.c.clientHeight-pad*2; return pad+h-(y-this.view.ymin)/(this.view.ymax-this.view.ymin)*h; }
+  _xFromPx(px){ const pad=36,w=this.c.clientWidth-pad*2; return this.view.xmin+(px-pad)/w*(this.view.xmax-this.view.xmin); }
+  draw(){ const g=this.g,c=this.c; const W=c.width=c.clientWidth*2,H=c.height=c.clientHeight*2; g.setTransform(1,0,0,1,0,0); g.clearRect(0,0,W,H); g.scale(2,2);
+    const pad=36,w=c.clientWidth-pad*2,h=c.clientHeight-pad*2; g.strokeStyle='#334'; g.beginPath(); g.moveTo(pad,pad); g.lineTo(pad,pad+h); g.lineTo(pad+w,pad+h); g.stroke();
+    g.save(); g.beginPath(); g.rect(pad,pad,w,h); g.clip();
+    const colors=['#9ad','#ad9','#d9a','#a9d','#da9','#9da','#8ef','#e8f','#8fa','#fa8','#8ae'];
+    this.series.forEach((ys,si)=>{ g.strokeStyle=colors[si%colors.length]; g.beginPath(); let first=true; for(let i=0;i<this.xs.length;i++){ const x=this.xs[i]; if(x<this.view.xmin||x>this.view.xmax) continue; const X=this._xToPx(x), Y=this._yToPx(ys[i]); if(first){ g.moveTo(X,Y); first=false; } else g.lineTo(X,Y); } g.stroke(); });
+    g.restore();
+    if(this.cursor!=null){ const x=this._xFromPx(this.cursor); g.strokeStyle='#889'; g.setLineDash([4,4]); g.beginPath(); g.moveTo(this._xToPx(x),pad); g.lineTo(this._xToPx(x),pad+h); g.stroke(); g.setLineDash([]); }
+  }
+}
+
+const plotMain=new Plot($('plotMain'));
+const plotDelta=new Plot($('plotDelta'));
+
+function refresh(){
+  if(!state.laps.length) return;
+  // Resample laps
+  const N=1000; const lapsR=state.laps.map(l=> resampleLap(l,N)); const xs=[...Array(N)].map((_,i)=> i/(N-1));
+  // Main plot: ref in dicke Linien (v/th/br)
+  const ref=lapsR[state.ref];
+  const series=[]; const labels=[];
+  series.push(ref.sp); labels.push('Speed');
+  series.push(ref.thr); labels.push('Throttle');
+  series.push(ref.brk); labels.push('Brake');
+  plotMain.set(xs, series, labels);
+  // Delta
+  const deltas=[]; const dlabels=[];
+  lapsR.forEach((L,i)=>{ if(i===state.ref) return; deltas.push(deltaCurve(ref,L)); dlabels.push('Δ vs '+state.laps[i].name); });
+  plotDelta.set(xs, deltas.length? deltas : [new Array(N).fill(0)], dlabels);
+  // Track map
+  drawTrack(ref);
+  // Coach table (gegen beste Runde/Ideal)
+  buildCoach(ref);
+  // ref select
+  const sel=$('refLap'); sel.innerHTML=''; state.laps.forEach((l,i)=>{ const o=document.createElement('option'); o.value=i; o.textContent=`#${i+1} ${l.name}`; if(i===state.ref) o.selected=true; sel.appendChild(o); });
+  // status
+  $('status').textContent = `Runden geladen: ${state.laps.length} • Ref: ${state.laps[state.ref].name}`;
+}
+
+function drawTrack(ref){
+  const ctx=$('track').getContext('2d'), canvas=ctx.canvas;
+  canvas.width=canvas.clientWidth*2; canvas.height=canvas.clientHeight*2; ctx.setTransform(2,0,0,2,0,0);
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  const pad=20, W=canvas.clientWidth-pad*2, H=canvas.clientHeight-pad*2;
+  ctx.strokeStyle='#344'; ctx.strokeRect(pad,pad,W,H);
+  const xs = ref.x.some(v=>v!=null)? ref.x : ref.lon, ys = ref.y.some(v=>v!=null)? ref.y : ref.lat;
+  if(!xs || !ys || xs.every(v=>v==null) || ys.every(v=>v==null)) { ctx.fillStyle='#cfd8dc'; ctx.fillText('Keine Map-Kanäle (x/y oder lat/lon) gefunden', pad+8, pad+18); return; }
+  const xmin=Math.min(...xs.filter(v=>v!=null)), xmax=Math.max(...xs.filter(v=>v!=null));
+  const ymin=Math.min(...ys.filter(v=>v!=null)), ymax=Math.max(...ys.filter(v=>v!=null));
+  const sx=x=> pad+(x-xmin)/(xmax-xmin)*W, sy=y=> pad+H-(y-ymin)/(ymax-ymin)*H;
+  ctx.strokeStyle='#8ab4ff'; ctx.beginPath();
+  xs.forEach((x,i)=>{ if(x==null||ys[i]==null) return; const X=sx(x), Y=sy(ys[i]); if(i===0) ctx.moveTo(X,Y); else ctx.lineTo(X,Y); });
+  ctx.stroke();
+  // Cursor point
+  const t=ref.progress.map((_,i)=> i/(ref.progress.length-1)); // proxy
+  const i=0; // simple, could be improved
+}
+
+function buildCoach(ref){
+  const N=ref.sp.length; const t=ref.progress.map((_,i)=> i/(N-1));
+  // corner detection via local minima in speed
+  const mins=[]; for(let i=3;i<N-3;i++){ if(ref.sp[i]<ref.sp[i-1]&&ref.sp[i]<ref.sp[i+1]&&ref.sp[i]<ref.sp[i-2]&&ref.sp[i]<ref.sp[i+2]) mins.push(i); }
+  // merge close
+  const merged=[]; const minGap=40; for(const idx of mins){ if(!merged.length||idx-merged[merged.length-1]>minGap) merged.push(idx); else if(ref.sp[idx]<ref.sp[merged[merged.length-1]]) merged[merged.length-1]=idx; }
+  const tbody=$('coachTable').querySelector('tbody'); tbody.innerHTML='';
+  const br=ref.brk.map(x=>x/100), th=ref.thr.map(x=>x/100);
+  merged.forEach((ai,ci)=>{
+    let bi=ai; while(bi>1 && br[bi]>0.1) bi--; while(bi>1 && br[bi]<=0.1) bi--;
+    let gi=ai; while(gi<th.length-2 && th[gi]<0.05) gi++;
+    let oi=ai; const vin=ref.sp[Math.max(0,bi)]; while(oi<ref.sp.length-2 && ref.sp[oi]<vin) oi++;
+    const v_in=vin, v_apex=ref.sp[ai], v_out=ref.sp[Math.min(ref.sp.length-1,oi)];
+    const t_in=(t[Math.max(0,bi)]*ref.T).toFixed(2), t_apex=(t[ai]*ref.T).toFixed(2), t_out=(t[Math.min(N-1,oi)]*ref.T).toFixed(2);
+    // crude suggestions
+    let tip='–';
+    if(ref.brk[ai-1]>85 && ref.sp[ai]<v_in*0.55) tip='kürzer, aber fester bremsen; Trail früher lösen (Apex-Roll)';
+    if(ref.thr[ai+5]<10 && v_out< v_in*0.8) tip='früher progressiv ans Gas; 0→60% in 0.5s';
+    const tr=document.createElement('tr');
+    tr.innerHTML=`<td>${ci+1}</td><td>${t_in} → <b>${t_apex}</b> → ${t_out}s</td>
+    <td>${v_in.toFixed(0)} / <b>${v_apex.toFixed(0)}</b> / ${v_out.toFixed(0)} km/h</td>
+    <td>${(ref.brk.slice(Math.max(0,bi),ai).reduce((a,v)=>a+v,0)/Math.max(1,ai-bi)).toFixed(0)}%</td>
+    <td>${(ref.thr.slice(ai,Math.min(N-1,oi)).reduce((a,v)=>a+v,0)/Math.max(1,oi-ai)).toFixed(0)}%</td>
+    <td>–</td><td>${tip}</td>`;
+    tbody.appendChild(tr);
+  });
+}
+
+$('telemetry').addEventListener('change', (ev)=>{
+  const fs=[...ev.target.files].slice(0,10); let loaded=0;
+  fs.forEach(f=>{ const r=new FileReader(); r.onload=()=>{ const rows=parseText(r.result); const lap=buildLap(f.name, rows); state.laps.push(lap); loaded++; if(loaded===fs.length){ state.ref=0; refresh(); } }; r.readAsText(f); });
+});
+$('videoFile').addEventListener('change', ()=>{
+  const f=$('videoFile').files[0]; if(!f) return; const url=URL.createObjectURL(f); $('video').src=url; state.video=$('video');
+  $('video').addEventListener('timeupdate', ()=>{ state.cursor = $('video').currentTime + state.offset; plotMain.cursor = plotMain._xToPx(state.cursor); plotMain.draw(); });
+});
+$('offset').addEventListener('change', ()=>{ state.offset=parseFloat($('offset').value)||0; });
+$('smooth').addEventListener('change', ()=>{ state.smooth=parseInt($('smooth').value,10); state.laps=state.laps.map(l=> buildLap(l.name, l.raw)); refresh(); });
+$('refLap').addEventListener('change', ()=>{ state.ref=parseInt($('refLap').value,10)||0; refresh(); });
+$('btnAvg').addEventListener('click', ()=>{
+  if(!state.laps.length) return;
+  const N=1000; const lapsR=state.laps.map(l=> resampleLap(l,N));
+  const avg=(arrs)=> arrs[0].map((_,i)=> arrs.reduce((a,ar)=>a+ar[i],0)/arrs.length);
+  const L={ name:'Ø‑Lap', T: state.laps.reduce((a,l)=>a+l.T,0)/state.laps.length };
+  L.sp=avg(lapsR.map(l=>l.sp)); L.thr=avg(lapsR.map(l=>l.thr)); L.brk=avg(lapsR.map(l=>l.brk)); L.lat=avg(lapsR.map(l=>l.lat)); L.lon=avg(lapsR.map(l=>l.lon));
+  L.gear=avg(lapsR.map(l=>l.gear)); L.progress=[...Array(N)].map((_,i)=> i/(N-1));
+  state.laps.push(L); refresh();
+});
+$('btnIdeal').addEventListener('click', ()=>{
+  if(state.laps.length<2) return;
+  const N=1000; const lapsR=state.laps.map(l=> resampleLap(l,N));
+  const pick=(fn,arrs)=> arrs[0].map((_,i)=> fn(arrs.map(a=>a[i])));
+  const L={ name:'Ideal‑Lap', T: Math.min(...state.laps.map(l=>l.T)) };
+  L.sp=pick(Math.max, lapsR.map(l=>l.sp)); L.thr=pick(Math.max, lapsR.map(l=>l.thr)); L.brk=pick(Math.min, lapsR.map(l=>l.brk));
+  L.lat=pick((a)=>a.reduce((x,y)=>x+y,0)/a.length, lapsR.map(l=>l.lat)); L.lon=pick((a)=>a.reduce((x,y)=>x+y,0)/a.length, lapsR.map(l=>l.lon));
+  L.gear=pick((a)=>a.reduce((x,y)=>x+y,0)/a.length, lapsR.map(l=>l.gear)); L.progress=[...Array(N)].map((_,i)=> i/(N-1));
+  state.laps.push(L); refresh();
+});
+$('btnReset').addEventListener('click', ()=>{ state.laps=[]; state.ref=0; refresh(); });
+</script>
+</body>
+</html>
